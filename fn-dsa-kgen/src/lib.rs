@@ -146,6 +146,30 @@ macro_rules! kgen_impl {
         }
     }
 
+    #[cfg(feature = "hazmat")]
+    impl $typename {
+
+        /// HAZMAT: generate a key pair deterministically from a seed.
+        ///
+        /// `keygen()` draws a 32-byte seed from its random source and
+        /// calls this function; the output depends only on `logn` and
+        /// `seed`. Key generation uses fixed-point arithmetic, so the
+        /// output is the same on every platform, with or without AVX2.
+        ///
+        /// The caller is responsible for the seed: it MUST be 32 bytes
+        /// of secret, uniformly random data, used for one key pair only.
+        /// Anyone who learns the seed learns the signing key. The degree
+        /// and output sizes are checked as in `keygen()`.
+        pub fn keygen_from_seed_hazmat(&mut self,
+            logn: u32, seed: &[u8; 32], sign_key: &mut [u8], vrfy_key: &mut [u8])
+        {
+            assert!(logn >= ($logn_min) && logn <= ($logn_max));
+            keygen_inner_seeded(logn, seed, sign_key, vrfy_key,
+                &mut self.tmp_i8, &mut self.tmp_u16,
+                &mut self.tmp_u32, &mut self.tmp_fxr);
+        }
+    }
+
     impl Default for $typename {
         fn default() -> Self {
             Self {
@@ -196,16 +220,27 @@ fn keygen_inner<T: CryptoRng + RngCore>(logn: u32, rng: &mut T,
     tmp_i8: &mut [i8], tmp_u16: &mut [u16],
     tmp_u32: &mut [u32], tmp_fxr: &mut [fxp::FXR])
 {
+    // Get a new seed. Everything is generated deterministically from
+    // the seed.
+    let mut seed = [0u8; 32];
+    rng.fill_bytes(&mut seed);
+    keygen_inner_seeded(logn, &seed, sign_key, vrfy_key,
+        tmp_i8, tmp_u16, tmp_u32, tmp_fxr);
+    seed.zeroize();
+}
+
+// Generate a new key pair deterministically from a 32-byte seed. Same
+// parameters and temporaries as keygen_inner().
+fn keygen_inner_seeded(logn: u32, seed: &[u8; 32],
+    sign_key: &mut [u8], vrfy_key: &mut [u8],
+    tmp_i8: &mut [i8], tmp_u16: &mut [u16],
+    tmp_u32: &mut [u32], tmp_fxr: &mut [fxp::FXR])
+{
     assert!(2 <= logn && logn <= 10);
     assert!(sign_key.len() == sign_key_size(logn));
     assert!(vrfy_key.len() == vrfy_key_size(logn));
 
     let n = 1usize << logn;
-
-    // Get a new seed. Everything is generated deterministically from
-    // the seed.
-    let mut seed = [0u8; 32];
-    rng.fill_bytes(&mut seed);
 
     // Make f, g, F and G.
     // Keygen is slow enough that the runtime cost for AVX2 detection
@@ -223,13 +258,13 @@ fn keygen_inner<T: CryptoRng + RngCore>(logn: u32, rng: &mut T,
         if fn_dsa_comm::has_avx2() {
             unsafe {
                 keygen_from_seed_avx2(
-                    logn, &seed, f, g, F, G, t16, tmp_u32, tmp_fxr);
+                    logn, seed, f, g, F, G, t16, tmp_u32, tmp_fxr);
                 fn_dsa_comm::mq_avx2::mqpoly_div_small_nttx(logn, f, g, h, t16);
             }
             break;
         }
 
-        keygen_from_seed(logn, &seed, f, g, F, G, t16, tmp_u32, tmp_fxr);
+        keygen_from_seed(logn, seed, f, g, F, G, t16, tmp_u32, tmp_fxr);
         mq::mqpoly_div_small_nttx(logn, f, g, h, t16);
         break;
     }
@@ -799,6 +834,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Random source that yields one fixed 32-byte seed.
+    #[cfg(feature = "hazmat")]
+    struct SeedRng([u8; 32]);
+    #[cfg(feature = "hazmat")]
+    impl CryptoRng for SeedRng {}
+    #[cfg(feature = "hazmat")]
+    impl RngCore for SeedRng {
+        fn next_u32(&mut self) -> u32 { unimplemented!() }
+        fn next_u64(&mut self) -> u64 { unimplemented!() }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.copy_from_slice(&self.0);
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8])
+            -> Result<(), RngError>
+        {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "hazmat")]
+    #[test]
+    fn test_keygen_from_seed_hazmat() {
+        let mut kg = KeyPairGenerator512::default();
+        let mut sk1 = [0u8; sign_key_size(FN_DSA_LOGN_512)];
+        let mut vk1 = [0u8; vrfy_key_size(FN_DSA_LOGN_512)];
+        let mut sk2 = [0u8; sign_key_size(FN_DSA_LOGN_512)];
+        let mut vk2 = [0u8; vrfy_key_size(FN_DSA_LOGN_512)];
+        let seed = [0x5Au8; 32];
+
+        // keygen() is keygen_from_seed_hazmat() on the seed it draws.
+        kg.keygen(FN_DSA_LOGN_512, &mut SeedRng(seed), &mut sk1, &mut vk1);
+        kg.keygen_from_seed_hazmat(FN_DSA_LOGN_512, &seed, &mut sk2, &mut vk2);
+        assert!(sk1 == sk2 && vk1 == vk2);
+
+        // A different seed gives a different key pair.
+        kg.keygen_from_seed_hazmat(FN_DSA_LOGN_512, &[0xA5u8; 32],
+            &mut sk2, &mut vk2);
+        assert!(sk1 != sk2 && vk1 != vk2);
     }
 
     #[test]

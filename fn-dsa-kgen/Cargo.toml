@@ -24,3 +24,4 @@ num-traits.workspace = true
 [features]
 default = []
 no_avx2 = []
+hazmat = []
